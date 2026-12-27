@@ -249,7 +249,7 @@ def build(
             if is_auth_error(exc) and cred is not None and cred.kind == "personal":
                 raise LLMKeyRejected(
                     f"Clé LLM personnelle de {cred.owner} refusée par la passerelle : "
-                    "mettez-la à jour dans Paramètres → Clés LLM") from exc
+                    "mettez-la à jour dans Profil → Clés LLM") from exc
             log.warning("Analyse LLM indisponible : %s", exc)
             record("LLM indisponible : proposition sans analyse", status="error",
                    erreur=f"{type(exc).__name__}: {exc}"[:500])
