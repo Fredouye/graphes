@@ -8,7 +8,7 @@
 
 Rien n'est modifié sur le serveur. Sans LLM (clé absente ou refusée, panne), le graphe continue sans suggestions.
 
-Peut servir de modèle : formulaire avec suggestions, inventaire et SSH partagés avec linux_updates, étape conditionnelle,
+Peut servir de modèle : formulaire avec suggestions, cibles et SSH partagés avec linux_updates, étape conditionnelle,
 réponse structurée du LLM, validation humaine avec interrupt().
 """
 
@@ -56,7 +56,7 @@ COMPRESSION_GAIN = 0.8   # part gagnée, en général, en compressant un log au 
 
 
 class InputState(TypedDict):
-    host: Annotated[str, Field(title="Nom du serveur", description="Hôte déclaré dans l'inventaire", min_length=1)]
+    host: Annotated[str, Field(title="Nom du serveur", description="Serveur déclaré dans les cibles", min_length=1)]
 
 
 class FileSystem(TypedDict):
@@ -161,13 +161,13 @@ def parse_df(output: str) -> list[dict]:
 
 
 async def collect(state: State) -> dict:
-    """Vérifie que le serveur est dans l'inventaire, s'y connecte en SSH et lance une seule commande
+    """Vérifie que le serveur est déclaré dans les cibles, s'y connecte en SSH et lance une seule commande
     en lecture seule (df, sans sudo) pour mesurer l'occupation des systèmes de fichiers."""
     s = get_settings()
     hosts = load_inventory(s.linux_inventory_path)
     host = hosts.get(state["host"])
     if host is None:
-        raise ValueError(f"Hôte {state['host']!r} absent de l'inventaire (disponibles : {', '.join(sorted(hosts))})")
+        raise ValueError(f"Hôte {state['host']!r} absent des cibles (serveurs autorisés : {', '.join(sorted(hosts))})")
     async with connect(host, s.ssh_key_path, s.ssh_known_hosts_path, s.ssh_connect_timeout, s.ssh_command_timeout) as runner:
         r = await runner.run(DF)
     if r.rc != 0:

@@ -5,7 +5,7 @@ check_target → collect → (rien à corriger → END) → analyze → human_re
 
 - Seules les mises à jour qui corrigent un problème de sécurité sont proposées et appliquées ; les autres
   sont seulement signalées.
-- Connexion SSH avec la clé dédiée vers les seuls hôtes de l'inventaire.
+- Connexion SSH vers les seuls serveurs déclarés dans les cibles (Administration → Cibles).
 - Le LLM résume et signale les risques : il ne choisit rien et ne produit jamais de commande. Les commandes
   exécutées viennent toutes de app/linux/pkg.py (livré dans l'image).
 """
@@ -35,23 +35,23 @@ from app.linux.ssh import Runner, connect
 # Nom stable : le module est chargé dynamiquement par le registre sous un nom technique
 log = logging.getLogger("graphs.linux_updates")
 
-DESCRIPTION = ("Se connecte en SSH à un hôte de l'inventaire, liste les mises à jour de sécurité "
-               "et les applique après validation")
+DESCRIPTION = ("Liste les mises à jour de sécurité d'un serveur Linux et les applique après validation. "
+               "Le LLM en résume les risques. Ne redémarre jamais le serveur")
 SECURITY = "security"           # seule option de app/linux/pkg.py utilisée ici
 MAX_UPDATES_TO_LLM = 300
 MAX_IGNORED_SHOWN = 20
 
 
 class InputState(TypedDict):
-    host: Annotated[str, Field(title="Nom du serveur", description="Hôte déclaré dans l'inventaire", min_length=1)]
+    host: Annotated[str, Field(title="Nom du serveur", description="Serveur déclaré dans les cibles", min_length=1)]
 
 
 def input_suggestions() -> dict[str, list[str]]:
-    """Valeurs proposées dans le formulaire de l'UI (hôtes de l'inventaire)."""
+    """Valeurs proposées dans le formulaire de l'UI (cibles SSH)."""
     try:
         return {"host": sorted(load_inventory(get_settings().linux_inventory_path))}
-    except Exception as exc:  # inventaire illisible : formulaire sans suggestions
-        log.warning("Inventaire illisible : %s", exc)
+    except Exception as exc:  # liste illisible : formulaire sans suggestions
+        log.warning("Cibles illisibles : %s", exc)
         return {}
 
 
@@ -176,7 +176,7 @@ def build(
         hosts = inventory_loader()
         if state["host"] not in hosts:
             raise ValueError(
-                f"Hôte {state['host']!r} absent de l'inventaire (hôtes autorisés : {', '.join(sorted(hosts)) or 'aucun'})"
+                f"Hôte {state['host']!r} absent des cibles (serveurs autorisés : {', '.join(sorted(hosts)) or 'aucun'})"
             )
         return hosts[state["host"]]
 
@@ -195,16 +195,16 @@ def build(
         }
 
     def check_target(state: State) -> dict:
-        """Vérifie que le serveur demandé est déclaré dans l'inventaire (config/inventory.yaml) et
-        récupère son adresse, son port et le compte SSH à utiliser. Un nom absent de l'inventaire
+        """Vérifie que le serveur demandé est déclaré dans les cibles (Administration → Cibles) et
+        récupère son adresse, son port et le compte SSH à utiliser. Un nom absent des cibles
         arrête l'exécution : le graphe ne se connecte jamais à une machine non déclarée."""
         host = host_of(state)
-        record(f"Serveur « {host.name} » trouvé dans l'inventaire",
+        record(f"Serveur « {host.name} » trouvé dans les cibles",
                adresse=host.address, port=host.port, compte_ssh=host.user)
         return {}
 
     async def collect(state: State) -> dict:
-        """Se connecte en SSH (clé dédiée ; l'empreinte du serveur doit figurer dans known_hosts) et
+        """Se connecte en SSH (seulement si le serveur présente l'empreinte enregistrée pour cette cible) et
         collecte, en lecture seule : le système (/etc/os-release), les mises à jour disponibles et
         celles de sécurité (dnf ou apt), la version installée des paquets concernés et le besoin de
         redémarrage. Rien n'est modifié sur le serveur.
@@ -352,7 +352,7 @@ def build(
 
     g = StateGraph(State, input_schema=InputState)
     # Titres affichés ; ne pas renommer les fonctions : une exécution en attente de validation ne pourrait plus reprendre
-    for fn, title in ((check_target, "Contrôle de l'inventaire"), (collect, "Recherche des mises à jour"),
+    for fn, title in ((check_target, "Contrôle de la cible"), (collect, "Recherche des mises à jour"),
                       (analyze, "Analyse par le LLM"), (human_review, "Validation"), (rejected, "Rejet"),
                       (apply, "Application des mises à jour"), (apply_failed, "Échec de l'application"), (verify, "Vérification")):
         g.add_node(fn.__name__, fn, metadata={"title": title})
