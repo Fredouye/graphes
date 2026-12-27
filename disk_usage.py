@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 DESCRIPTION = ("Exemple : occupation des disques d'un hôte (lecture seule) ; dès 50 %, le LLM suggère des purges et compressions "
                "dans /var/log ; alerte à valider dès 85 %")
 
-THRESHOLD = 85      # % d'occupation à partir duquel une alerte est levée
+THRESHOLD = 45      # % d'occupation à partir duquel une alerte est levée
 LOG_THRESHOLD = 50  # % d'occupation du système de fichiers de /var/log à partir duquel ses logs sont analysés
 LOG_DIR = "/var/log"
 MAX_FILES = 150     # fichiers listés, les plus gros d'abord (la sortie d'une commande est limitée à 20 000 caractères)
