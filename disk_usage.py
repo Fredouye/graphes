@@ -94,6 +94,12 @@ class LogAnalysisState(TypedDict):
     suggestions: Annotated[list[SuggestionState], Field(title="Suggestions")]
 
 
+# Compte rendu affiché dans le résumé de l'exécution (Dédale : README, « Mise en page »)
+class Report(TypedDict):
+    facts: Annotated[dict[str, str], Field(title="Essentiel")]
+    sections: Annotated[list[dict], Field(title="Texte")]
+
+
 class State(InputState):
     logs: NotRequired[Annotated[Logs, Field(title="Contenu de /var/log")]]
     log_analysis: NotRequired[Annotated[LogAnalysisState, Field(title="Analyse des logs")]]
@@ -103,6 +109,7 @@ class State(InputState):
     comment: NotRequired[Annotated[str, Field(title="Commentaire")]]
     reviewer: NotRequired[Annotated[str, Field(title="Décision prise par")]]
     result: NotRequired[Annotated[str, Field(title="Résultat")]]
+    report: NotRequired[Annotated[Report, Field(title="Compte rendu")]]
 
 
 class Suggestion(BaseModel):
@@ -286,6 +293,29 @@ def summary(fs: list[dict]) -> str:
     return "\n".join(f"{f['mount']} : {f['used_pct']} % ({f['avail_gib']} Gio libres sur {f['size_gib']})" for f in fs)
 
 
+def size_text(mib: float) -> str:
+    return (f"{mib / 1024:.1f} Gio" if mib >= 1024 else f"{mib:.0f} Mio" if mib >= 10 else f"{mib:.1f} Mio").replace(".", ",")
+
+
+TITLES = {"compresser": "À compresser", "purger": "À purger", "rotation": "Rotation à régler"}
+
+
+def layout(state: State, text: str) -> dict:
+    """Mêmes informations que le texte, mises en page pour l'UI. text : ce qu'il faut retenir."""
+    facts = {f["mount"]: f"{f['used_pct']} % ({f['avail_gib']} Gio libres sur {f['size_gib']})".replace(".", ",") for f in state["filesystems"]}
+    sections = [{"text": text}]
+    if analysis := state.get("log_analysis"):
+        logs = state["logs"]
+        hidden = f", sans compter {len(logs['unreadable'])} répertoire(s) illisible(s)" if logs["unreadable"] else ""
+        facts[LOG_DIR] = f"{size_text(logs['total_mib'])} dans {logs['count']} fichiers{hidden}"
+        sections.append({"title": "Analyse des logs", "text": analysis["summary"]})
+        for s in analysis["suggestions"]:
+            gain = f" : environ {size_text(s['gain_mib'])}" if s["gain_mib"] is not None else ""
+            sections.append({"title": f"{TITLES[s['action']]}{gain}", "items": s["files"],
+                             "text": s["reason"] + (f"\nPrécaution : {s['caution']}" if s["caution"] else "")})
+    return {"facts": facts, "sections": sections}
+
+
 def route_after_logs(state: State) -> Literal["human_review", "ok"]:
     return "human_review" if state["alerts"] else "ok"
 
@@ -293,15 +323,17 @@ def route_after_logs(state: State) -> Literal["human_review", "ok"]:
 def ok(state: State) -> dict:
     """Aucun système de fichiers n'atteint le seuil d'alerte : résumé, suggestions éventuelles sur les logs, et fin sans validation."""
     return {"result": f"{state['host']} : aucun système de fichiers à {THRESHOLD} % ou plus.\n{summary(state['filesystems'])}"
-                      + logs_text(state)}
+                      + logs_text(state),
+            "report": layout(state, f"Aucun système de fichiers à {THRESHOLD} % ou plus.")}
 
 
 def human_review(state: State) -> dict:
     """Au moins un système de fichiers atteint le seuil : attend qu'un approver prenne acte de
     l'alerte (validation) ou l'ignore (rejet). Aucune action n'est exécutée sur le serveur."""
+    reached = ", ".join(a["mount"] for a in state["alerts"])
     decision = interrupt({
-        "question": f"{len(state['alerts'])} système(s) de fichiers à {THRESHOLD} % ou plus sur {state['host']}. "
-                    "Prendre en compte l'alerte ?",
+        "question": f"Prendre en compte l'alerte disque sur {state['host']} ?",
+        **layout(state, f"Seuil de {THRESHOLD} % atteint : {reached}. Aucune action ne sera exécutée sur le serveur."),
         "proposal": f"Seuil atteint :\n{summary(state['alerts'])}\n\nTous :\n{summary(state['filesystems'])}{logs_text(state)}\n\n"
                     "Aucune action ne sera exécutée sur le serveur.",
     })
@@ -312,6 +344,7 @@ def human_review(state: State) -> dict:
         "reviewer": decision.get("reviewer", ""),
         "result": f"Alerte {'prise en compte' if approved else 'ignorée'} : "
                   + ", ".join(f"{a['mount']} {a['used_pct']} %" for a in state["alerts"]) + logs_text(state),
+        "report": layout(state, f"Alerte {'prise en compte' if approved else 'ignorée'} : {reached}."),
     }
 
 

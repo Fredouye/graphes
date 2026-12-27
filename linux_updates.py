@@ -86,6 +86,12 @@ class After(TypedDict):
     checked_at: Annotated[str, Field(title="Vérifié le")]
 
 
+# Compte rendu affiché dans le résumé de l'exécution (Dédale : README, « Mise en page »)
+class Report(TypedDict):
+    facts: Annotated[dict[str, str], Field(title="Essentiel")]
+    sections: Annotated[list[dict], Field(title="Texte")]
+
+
 class State(InputState):
     os: NotRequired[Annotated[str, Field(title="Système")]]
     family: NotRequired[Annotated[str, Field(title="Gestionnaire de paquets")]]
@@ -106,6 +112,7 @@ class State(InputState):
     apply_ok: NotRequired[Annotated[bool, Field(title="Application réussie")]]
     after: NotRequired[Annotated[After, Field(title="Après la mise à jour")]]
     result: NotRequired[Annotated[str, Field(title="Résultat")]]
+    report: NotRequired[Annotated[Report, Field(title="Compte rendu")]]
 
 
 class Analysis(BaseModel):
@@ -155,10 +162,49 @@ def security_unknown(facts: Facts) -> str | None:
     return next((w for w in facts.warnings if "sécurité inconnue" in w), None)
 
 
-def ignored_text(names: list[str]) -> str:
+def shown_names(names: list[str]) -> str:
     more = len(names) - MAX_IGNORED_SHOWN
-    return (f"{len(names)} autre(s) mise(s) à jour en attente, sans correctif de sécurité, non appliquée(s) : "
-            + ", ".join(names[:MAX_IGNORED_SHOWN]) + (f" et {more} de plus" if more > 0 else ""))
+    return ", ".join(names[:MAX_IGNORED_SHOWN]) + (f" et {more} de plus" if more > 0 else "")
+
+
+def ignored_text(names: list[str]) -> str:
+    return f"{len(names)} autre(s) mise(s) à jour en attente, sans correctif de sécurité, non appliquée(s) : {shown_names(names)}"
+
+
+def count_text(n: int, what: str = "mise") -> str:
+    return f"{n} {what}{'s' if n > 1 else ''}"
+
+
+SEVERITIES = {"critical": "Critique", "important": "Importante", "moderate": "Modérée", "low": "Faible"}   # de la plus haute à la plus basse
+
+
+def highest_severity(updates: list[dict]) -> str:
+    found = {(u.get("severity") or "").lower() for u in updates}
+    return next((label for level, label in SEVERITIES.items() if level in found), "Non précisée")
+
+
+def reboot_fact(state: dict) -> str:
+    """Redémarrage, tel qu'il se présentera après la mise à jour."""
+    if state.get("reboot_required"):
+        return "Déjà nécessaire, à faire vous-même"
+    if state.get("kernel_update"):
+        return "Nécessaire ensuite, à faire vous-même"
+    return "Pas nécessaire pour l'instant" if state.get("reboot_required") is False else "Inconnu"
+
+
+def layout(state: dict) -> dict:
+    """Proposition mise en page pour l'UI ; `proposal` en garde le texte, pour l'API, le serveur MCP et les webhooks."""
+    analysis = state["analysis"]
+    sections = [{"title": "Résumé du LLM" if analysis["source"] == "llm" else "Analyse", "text": analysis["summary"]}]
+    if analysis["risks"]:
+        sections.append({"title": "Points d'attention", "items": analysis["risks"]})
+    sections.append({"title": "Paquets à mettre à jour", "updates": True})   # place du tableau `updates`
+    if state.get("ignored"):
+        sections.append({"title": "Non appliquées", "text": f"Sans correctif de sécurité : {shown_names(state['ignored'])}"})
+    if state.get("warnings"):
+        sections.append({"title": "Avertissements de collecte", "items": state["warnings"]})
+    return {"facts": {"Système": state["os"], "Sévérité la plus haute": highest_severity(state["updates"]), "Redémarrage": reboot_fact(state)},
+            "sections": sections}
 
 
 # ------------------------------------------------------------------ graphe
@@ -224,6 +270,10 @@ def build(
                  f"{state['host']} ({facts.os_name}) est à jour. ")
                 + f"Redémarrage nécessaire : {reboot_text(facts.reboot_required)} (non effectué)."
             )
+            out["report"] = {
+                "facts": {"Système": facts.os_name, "Redémarrage nécessaire": reboot_text(facts.reboot_required).capitalize()},
+                "sections": [{"title": "Résultat", "text": "Aucune mise à jour de sécurité à appliquer."
+                              + (f"\nAutres mises à jour en attente, non appliquées : {shown_names(out['ignored'])}." if facts.updates else "")}]}
         return out
 
     def after_collect(state: State) -> Literal["analyze", "__end__"]:
@@ -277,9 +327,11 @@ def build(
         """Suspend l'exécution jusqu'à la décision d'un approver, qui voit la proposition et la liste des
         mises à jour de sécurité : valider (toutes sont appliquées) ou rejeter. Rien n'est modifié sur le
         serveur sans cette validation."""
+        n = len(state["updates"])
         decision = interrupt({
-            "question": f"Appliquer les mises à jour de sécurité sur {state['host']} ?",
+            "question": f"Appliquer {count_text(n)} à jour de sécurité sur {state['host']} ?",
             "proposal": state["proposal"],
+            **layout(state),
             "updates": state["updates"],
         })
         # Exécution mise en attente quand le graphe proposait encore toutes les mises à jour
@@ -297,7 +349,8 @@ def build(
 
     def rejected(state: State) -> dict:
         """Rejet : l'exécution se termine sans aucune commande sur le serveur."""
-        return {"result": f"Rejeté par {state.get('reviewer') or '?'} : aucune modification sur {state['host']}"}
+        return {"result": f"Rejeté par {state.get('reviewer') or '?'} : aucune modification sur {state['host']}",
+                "report": {"facts": {}, "sections": [{"title": "Résultat", "text": f"Rien n'a été modifié sur {state['host']}."}]}}
 
     async def apply(state: State) -> dict:
         """Applique en SSH les seules mises à jour de sécurité : dnf upgrade --security, ou apt-get update
@@ -348,7 +401,16 @@ def build(
             + (f". Autres mises à jour, non appliquées : {others}" if known and others else "")
             + f". Redémarrage nécessaire : {reboot_text(after['reboot_required'])} (non effectué)."
         )
-        return {"after": after, "result": result}
+        left = str(after["security_remaining"]) if known else "inconnu"
+        report = {"facts": {"Mises à jour de sécurité": f"{state['security_count']} → {left}",
+                            "Redémarrage nécessaire": f"{reboot_text(after['reboot_required']).capitalize()}"
+                                                      + (", à faire vous-même" if after["reboot_required"] else "")},
+                  "sections": [{"title": "Résultat", "text":
+                                "Les mises à jour de sécurité sont appliquées. "
+                                + (("Il n'en reste aucune." if not facts.security_count else f"Il en reste {facts.security_count}.") if known
+                                   else "Impossible de savoir s'il en reste : avis de sécurité illisibles.")
+                                + (f"\nAutres mises à jour en attente, non appliquées : {others}." if known and others else "")}]}
+        return {"after": after, "result": result, "report": report}
 
     g = StateGraph(State, input_schema=InputState)
     # Titres affichés ; ne pas renommer les fonctions : une exécution en attente de validation ne pourrait plus reprendre
