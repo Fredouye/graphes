@@ -1,10 +1,12 @@
 """Mises à jour de sécurité Linux avec validation humaine (sans redémarrage : le besoin est seulement signalé).
 
-check_target → collect → (rien à corriger → END) → analyze → human_review → apply → verify → END
-                                                                          └→ rejected → END
+check_target → collect → (rien à corriger → END) → analyze → human_review → recheck → apply → verify → END
+                                                      ↑            └→ rejected → END
+                                                      └─ (nouvelles mises à jour depuis la validation) ─ recheck
 
 - Seules les mises à jour qui corrigent un problème de sécurité sont proposées et appliquées ; les autres
   sont seulement signalées.
+- Une demande peut attendre des jours : la liste est relue juste avant d'appliquer, et rien n'est appliqué sans avoir été validé.
 - Connexion SSH vers les seuls serveurs déclarés dans les cibles (Administration → Cibles).
 - Le LLM résume et signale les risques : il ne choisit rien et ne produit jamais de commande. Les commandes
   exécutées viennent toutes de app/linux/pkg.py (livré dans l'image).
@@ -40,6 +42,7 @@ DESCRIPTION = ("Liste les mises à jour de sécurité d'un serveur Linux et les 
 SECURITY = "security"           # seule option de app/linux/pkg.py utilisée ici
 MAX_UPDATES_TO_LLM = 300
 MAX_IGNORED_SHOWN = 20
+MAX_CHANGES_SHOWN = 20
 
 
 class InputState(TypedDict):
@@ -108,6 +111,7 @@ class State(InputState):
     approved: NotRequired[Annotated[bool, Field(title="Validée")]]
     comment: NotRequired[Annotated[str, Field(title="Commentaire")]]
     reviewer: NotRequired[Annotated[str, Field(title="Décision prise par")]]
+    changes: NotRequired[Annotated[list[str], Field(title="Nouveau depuis la validation")]]   # vide : tout ce qui sera appliqué a été validé
     apply_log: NotRequired[Annotated[list[AppliedCommand], Field(title="Commandes lancées")]]
     apply_ok: NotRequired[Annotated[bool, Field(title="Application réussie")]]
     after: NotRequired[Annotated[After, Field(title="Après la mise à jour")]]
@@ -175,6 +179,29 @@ def count_text(n: int, what: str = "mise") -> str:
     return f"{n} {what}{'s' if n > 1 else ''}"
 
 
+def changes_since(approved: list[dict], now: list[dict]) -> list[str]:
+    """Ce qui serait appliqué sans avoir été validé : paquet nouveau, ou dans une autre version. Un paquet qui n'est plus à mettre à jour ne
+    compte pas : tout le reste a été validé."""
+    seen = {(u["name"], u["arch"]): u["available"] for u in approved}
+    out = []
+    for u in now:
+        before = seen.get((u["name"], u["arch"]))
+        if before is None:
+            out.append(f"{u['name']} {u['available']} : nouveau")
+        elif before != u["available"]:
+            out.append(f"{u['name']} : {u['available']} au lieu de {before}")
+    return out
+
+
+def shown_changes(changes: list[str]) -> list[str]:
+    more = len(changes) - MAX_CHANGES_SHOWN
+    return changes[:MAX_CHANGES_SHOWN] + ([f"et {more} de plus"] if more > 0 else [])
+
+
+def changes_title(state: dict) -> str:
+    return f"Nouveau depuis la validation de {state.get('reviewer') or '?'} (rien n'a été appliqué)"
+
+
 SEVERITIES = {"critical": "Critique", "important": "Importante", "moderate": "Modérée", "low": "Faible"}   # de la plus haute à la plus basse
 
 
@@ -195,7 +222,8 @@ def reboot_fact(state: dict) -> str:
 def layout(state: dict) -> dict:
     """Proposition mise en page pour l'UI ; `proposal` en garde le texte, pour l'API, le serveur MCP et les webhooks."""
     analysis = state["analysis"]
-    sections = [{"title": "Résumé du LLM" if analysis["source"] == "llm" else "Analyse", "text": analysis["summary"]}]
+    sections = [{"title": changes_title(state), "items": shown_changes(state["changes"])}] if state.get("changes") else []
+    sections.append({"title": "Résumé du LLM" if analysis["source"] == "llm" else "Analyse", "text": analysis["summary"]})
     if analysis["risks"]:
         sections.append({"title": "Points d'attention", "items": analysis["risks"]})
     sections.append({"title": "Paquets à mettre à jour", "updates": True})   # place du tableau `updates`
@@ -240,6 +268,14 @@ def build(
             "collected_at": datetime.now(UTC).isoformat(timespec="seconds"),
         }
 
+    async def security_facts(state: State) -> tuple[Facts, dict]:
+        """Collecte en lecture seule. Échoue si les avis de sécurité sont illisibles, plutôt que de conclure que tout est corrigé."""
+        async with runner_factory(host_of(state)) as runner:
+            facts = await collect_facts(runner)
+        if facts.updates and (problem := security_unknown(facts)):
+            raise RuntimeError(f"Impossible de savoir quelles mises à jour corrigent un problème de sécurité : {problem}")
+        return facts, facts_state(facts)
+
     def check_target(state: State) -> dict:
         """Vérifie que le serveur demandé est déclaré dans les cibles (Administration → Cibles) et
         récupère son adresse, son port et le compte SSH à utiliser. Un nom absent des cibles
@@ -258,11 +294,7 @@ def build(
         Seules les mises à jour qui corrigent un problème de sécurité sont retenues ; les autres sont
         seulement citées. S'il n'y en a aucune, l'exécution s'arrête ici, sans validation. Si les avis de
         sécurité ne peuvent pas être lus, l'étape échoue plutôt que de conclure que tout est corrigé."""
-        async with runner_factory(host_of(state)) as runner:
-            facts = await collect_facts(runner)
-        if facts.updates and (problem := security_unknown(facts)):
-            raise RuntimeError(f"Impossible de savoir quelles mises à jour corrigent un problème de sécurité : {problem}")
-        out = facts_state(facts)
+        facts, out = await security_facts(state)
         if not out["updates"]:
             out["result"] = (
                 (f"{state['host']} ({facts.os_name}) : aucune mise à jour de sécurité à appliquer. "
@@ -286,17 +318,21 @@ def build(
         présentées comme non fiables (aucune instruction qu'elles contiendraient n'est suivie).
 
         LLM indisponible : la validation reste possible, sans résumé. Sans clé LLM personnelle, ou avec
-        une clé refusée par la passerelle, l'étape échoue."""
+        une clé refusée par la passerelle, l'étape échoue. Si la liste a changé depuis une validation, elle
+        continue sans résumé : la personne qui valide n'a pas forcément de clé."""
+        again = bool(state.get("changes"))
         facts_for_llm = {k: state.get(k) for k in ("host", "os", "family", "kernel_update", "reboot_required", "warnings")}
         facts_for_llm["update_count"] = len(state["updates"])
         facts_for_llm["updates"] = state["updates"][:MAX_UPDATES_TO_LLM]
         try:
             analysis = (await analyzer(facts_for_llm)).model_dump() | {"source": "llm"}
-        except (LLMKeyMissing, GraphBubbleUp):
-            raise  # pas de clé personnelle : l'étape échoue avec un message clair ; ou arrêt de l'exécution demandé
+        except GraphBubbleUp:
+            raise  # arrêt de l'exécution demandé
         except Exception as exc:  # LLM indisponible : la validation reste possible
+            if isinstance(exc, LLMKeyMissing) and not again:
+                raise  # pas de clé personnelle : l'étape échoue avec un message clair
             cred = current_credential.get()
-            if is_auth_error(exc) and cred is not None and cred.kind == "personal":
+            if not again and is_auth_error(exc) and cred is not None and cred.kind == "personal":
                 raise LLMKeyRejected(
                     f"Clé LLM personnelle de {cred.owner} refusée par la passerelle : "
                     "mettez-la à jour dans Profil → Clés LLM") from exc
@@ -307,6 +343,7 @@ def build(
 
         lines = [
             f"{state['host']} — {state['os']}",
+            *([f"{changes_title(state)} :", *[f"  - {c}" for c in shown_changes(state["changes"])], ""] if again else []),
             f"{len(state['updates'])} mise(s) à jour de sécurité à appliquer"
             + (", dont le noyau" if state.get("kernel_update") else ""),
             f"Redémarrage déjà requis : {reboot_text(state.get('reboot_required'))}"
@@ -326,10 +363,12 @@ def build(
     def human_review(state: State) -> dict:
         """Suspend l'exécution jusqu'à la décision d'un approver, qui voit la proposition et la liste des
         mises à jour de sécurité : valider (toutes sont appliquées) ou rejeter. Rien n'est modifié sur le
-        serveur sans cette validation."""
+        serveur sans cette validation. La demande revient si la liste a changé entre la validation et
+        l'application."""
         n = len(state["updates"])
         decision = interrupt({
-            "question": f"Appliquer {count_text(n)} à jour de sécurité sur {state['host']} ?",
+            "question": ("La liste a changé : appliquer" if state.get("changes") else "Appliquer")
+                        + f" {count_text(n)} à jour de sécurité sur {state['host']} ?",
             "proposal": state["proposal"],
             **layout(state),
             "updates": state["updates"],
@@ -344,8 +383,31 @@ def build(
             "reviewer": decision.get("reviewer", ""),
         }
 
-    def route_review(state: State) -> Literal["apply", "rejected"]:
-        return "apply" if state.get("approved") else "rejected"
+    def route_review(state: State) -> Literal["recheck", "rejected"]:
+        return "recheck" if state.get("approved") else "rejected"
+
+    async def recheck(state: State) -> dict:
+        """Juste avant d'appliquer, relit en lecture seule les mises à jour de sécurité du serveur, et les
+        compare à celles qui ont été validées. S'il y en a de nouvelles, ou dans une autre version, rien
+        n'est appliqué : la nouvelle liste est à valider. Celles qui ne sont plus proposées, le plus
+        souvent parce qu'elles ont été installées entre-temps, sont simplement retirées."""
+        _, out = await security_facts(state)
+        changes = changes_since(state["updates"], out["updates"])
+        record(f"Liste relue : {count_text(len(changes), 'changement')} à valider" if changes else "Liste relue : rien de nouveau",
+               validées=len(state["updates"]), maintenant=len(out["updates"]))
+        if not out["updates"]:
+            text = (f"Rien n'a été appliqué sur {state['host']} : aucune mise à jour de sécurité n'y est plus proposée. Elles ont sans doute été "
+                    "installées depuis la demande" + (" ; un dépôt est peut-être indisponible, voir les avertissements." if out["warnings"] else "."))
+            out |= {"result": text, "report": {
+                "facts": {"Système": out["os"], "Redémarrage nécessaire": reboot_text(out["reboot_required"]).capitalize()},
+                "sections": [{"title": "Résultat", "text": text},
+                             *([{"title": "Avertissements de collecte", "items": out["warnings"]}] if out["warnings"] else [])]}}
+        return out | {"changes": changes}
+
+    def after_recheck(state: State) -> Literal["analyze", "apply", "__end__"]:
+        if state.get("changes"):
+            return "analyze"
+        return "apply" if state["updates"] else END
 
     def rejected(state: State) -> dict:
         """Rejet : l'exécution se termine sans aucune commande sur le serveur."""
@@ -353,8 +415,8 @@ def build(
                 "report": {"facts": {}, "sections": [{"title": "Résultat", "text": f"Rien n'a été modifié sur {state['host']}."}]}}
 
     async def apply(state: State) -> dict:
-        """Applique en SSH les seules mises à jour de sécurité : dnf upgrade --security, ou apt-get update
-        puis install --only-upgrade des paquets concernés. Leurs dépendances suivent si nécessaire. Les
+        """Applique en SSH les seules mises à jour validées : dnf upgrade --security, ou apt-get update puis
+        install --only-upgrade, des paquets de la liste. Leurs dépendances suivent si nécessaire. Les
         commandes sont figées dans le code (app/linux/pkg.py), jamais construites à partir du texte du
         LLM, et les noms de paquets sont validés. Aucun redémarrage n'est effectué."""
         s = get_settings()
@@ -415,7 +477,7 @@ def build(
     g = StateGraph(State, input_schema=InputState)
     # Titres affichés ; ne pas renommer les fonctions : une exécution en attente de validation ne pourrait plus reprendre
     for fn, title in ((check_target, "Contrôle de la cible"), (collect, "Recherche des mises à jour"),
-                      (analyze, "Analyse par le LLM"), (human_review, "Validation"), (rejected, "Rejet"),
+                      (analyze, "Analyse par le LLM"), (human_review, "Validation"), (rejected, "Rejet"), (recheck, "Contrôle avant application"),
                       (apply, "Application des mises à jour"), (apply_failed, "Échec de l'application"), (verify, "Vérification")):
         g.add_node(fn.__name__, fn, metadata={"title": title})
     g.add_edge(START, "check_target")
@@ -423,6 +485,7 @@ def build(
     g.add_conditional_edges("collect", after_collect)
     g.add_edge("analyze", "human_review")
     g.add_conditional_edges("human_review", route_review)
+    g.add_conditional_edges("recheck", after_recheck)
     g.add_edge("rejected", END)
     g.add_conditional_edges("apply", route_apply)
     g.add_edge("verify", END)
