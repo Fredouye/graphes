@@ -166,6 +166,18 @@ def security_unknown(facts: Facts) -> str | None:
     return next((w for w in facts.warnings if "sécurité inconnue" in w), None)
 
 
+def doubt(warnings: list[str]) -> str:
+    """Ce qui empêche de conclure « à jour » quand la collecte ne trouve rien ; vide : rien. « Dépôt ignoré » : app/linux/collect.py."""
+    n = sum(w.startswith("Dépôt ignoré") for w in warnings)
+    if n:
+        return "un dépôt a été ignoré" if n == 1 else f"{n} dépôts ont été ignorés"
+    return "la liste est peut-être incomplète" if warnings else ""
+
+
+def warning_sections(warnings: list[str]) -> list[dict]:
+    return [{"title": "Avertissements de collecte", "items": warnings}] if warnings else []
+
+
 def shown_names(names: list[str]) -> str:
     more = len(names) - MAX_IGNORED_SHOWN
     return ", ".join(names[:MAX_IGNORED_SHOWN]) + (f" et {more} de plus" if more > 0 else "")
@@ -229,8 +241,7 @@ def layout(state: dict) -> dict:
     sections.append({"title": "Paquets à mettre à jour", "updates": True})   # place du tableau `updates`
     if state.get("ignored"):
         sections.append({"title": "Non appliquées", "text": f"Sans correctif de sécurité : {shown_names(state['ignored'])}"})
-    if state.get("warnings"):
-        sections.append({"title": "Avertissements de collecte", "items": state["warnings"]})
+    sections += warning_sections(state.get("warnings") or [])
     return {"facts": {"Système": state["os"], "Sévérité la plus haute": highest_severity(state["updates"]), "Redémarrage": reboot_fact(state)},
             "sections": sections}
 
@@ -292,20 +303,23 @@ def build(
         redémarrage. Rien n'est modifié sur le serveur.
 
         Seules les mises à jour qui corrigent un problème de sécurité sont retenues ; les autres sont
-        seulement citées. S'il n'y en a aucune, l'exécution s'arrête ici, sans validation. Si les avis de
-        sécurité ne peuvent pas être lus, l'étape échoue plutôt que de conclure que tout est corrigé."""
+        seulement citées. S'il n'y en a aucune, l'exécution s'arrête ici, sans validation ; si un dépôt a
+        été ignoré, le compte rendu le dit au lieu de conclure « à jour ». Si les avis de sécurité ne
+        peuvent pas être lus, l'étape échoue plutôt que de conclure que tout est corrigé."""
         facts, out = await security_facts(state)
         if not out["updates"]:
+            but = doubt(out["warnings"])
+            none = f"aucune mise à jour de sécurité trouvée, mais {but}" if but else "aucune mise à jour de sécurité à appliquer"
             out["result"] = (
-                (f"{state['host']} ({facts.os_name}) : aucune mise à jour de sécurité à appliquer. "
-                 f"{ignored_text(out['ignored'])}. " if facts.updates else
-                 f"{state['host']} ({facts.os_name}) est à jour. ")
+                (f"{state['host']} ({facts.os_name}) : {none}. " if facts.updates or but else f"{state['host']} ({facts.os_name}) est à jour. ")
+                + (f"{ignored_text(out['ignored'])}. " if facts.updates else "")
                 + f"Redémarrage nécessaire : {reboot_text(facts.reboot_required)} (non effectué)."
             )
             out["report"] = {
                 "facts": {"Système": facts.os_name, "Redémarrage nécessaire": reboot_text(facts.reboot_required).capitalize()},
-                "sections": [{"title": "Résultat", "text": "Aucune mise à jour de sécurité à appliquer."
-                              + (f"\nAutres mises à jour en attente, non appliquées : {shown_names(out['ignored'])}." if facts.updates else "")}]}
+                "sections": [{"title": "Résultat", "text": f"{none[0].upper()}{none[1:]}."
+                              + (f"\nAutres mises à jour en attente, non appliquées : {shown_names(out['ignored'])}." if facts.updates else "")},
+                             *warning_sections(out["warnings"])]}
         return out
 
     def after_collect(state: State) -> Literal["analyze", "__end__"]:
@@ -400,8 +414,7 @@ def build(
                     "installées depuis la demande" + (" ; un dépôt est peut-être indisponible, voir les avertissements." if out["warnings"] else "."))
             out |= {"result": text, "report": {
                 "facts": {"Système": out["os"], "Redémarrage nécessaire": reboot_text(out["reboot_required"]).capitalize()},
-                "sections": [{"title": "Résultat", "text": text},
-                             *([{"title": "Avertissements de collecte", "items": out["warnings"]}] if out["warnings"] else [])]}}
+                "sections": [{"title": "Résultat", "text": text}, *warning_sections(out["warnings"])]}}
         return out | {"changes": changes}
 
     def after_recheck(state: State) -> Literal["analyze", "apply", "__end__"]:
@@ -471,7 +484,8 @@ def build(
                                 "Les mises à jour de sécurité sont appliquées. "
                                 + (("Il n'en reste aucune." if not facts.security_count else f"Il en reste {facts.security_count}.") if known
                                    else "Impossible de savoir s'il en reste : avis de sécurité illisibles.")
-                                + (f"\nAutres mises à jour en attente, non appliquées : {others}." if known and others else "")}]}
+                                + (f"\nAutres mises à jour en attente, non appliquées : {others}." if known and others else "")},
+                               *warning_sections(facts.warnings)]}
         return {"after": after, "result": result, "report": report}
 
     g = StateGraph(State, input_schema=InputState)
